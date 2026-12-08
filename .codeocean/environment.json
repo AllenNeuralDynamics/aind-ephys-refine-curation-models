@@ -5,5 +5,41 @@
 		"registry_host_arg": true,
 		"git_ask_pass": true,
 		"mount_secrets": true
+	},
+	"installers": {
+		"conda": {
+			"packages": [
+				{
+					"name": "jupyterlab",
+					"version": "4.6.4"
+				}
+			]
+		},
+		"pip": {
+			"packages": [
+				{
+					"name": "aind-data-access-api",
+					"version": "1.10.0"
+				},
+				{
+					"name": "boto3",
+					"version": "1.43.106"
+				},
+				{
+					"name": "s3fs",
+					"version": "2026.9.0"
+				},
+				{
+					"name": "scikit-optimize",
+					"version": "0.10.2"
+				},
+				{
+					"name": "spikeinterface[full]",
+					"version": "0.105.4"
+				}
+			],
+			"options": {},
+			"pre_install_options": {}
+		}
 	}
 }
