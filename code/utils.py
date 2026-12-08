@@ -1,4 +1,7 @@
+import copy
+
 import boto3
+import numpy as np
 from botocore import UNSIGNED
 from botocore.config import Config
 
@@ -63,3 +66,51 @@ def get_all_ecephys_derived(
     else:
         responses_filt = responses
     return responses_filt
+
+
+def bombcell_noise_labels(metrics, noise_thresholds):
+    """Label units "noise"/"neural" with only the Bombcell noise section (missing metrics are skipped)."""
+    from spikeinterface.curation import bombcell_label_units
+
+    noise_thresholds = {m: t for m, t in noise_thresholds.items() if m in metrics.columns}
+    labels = bombcell_label_units(
+        external_metrics=metrics.reset_index(drop=True), thresholds={"noise": noise_thresholds}
+    )["bombcell_label"].to_numpy()
+    return np.where(labels == "noise", "noise", "neural")
+
+
+def tune_bombcell_noise_thresholds(metrics, human_labels, start_thresholds, n_candidates=20, n_passes=3):
+    """Coordinate descent on each "greater"/"less" bound, maximizing balanced accuracy vs human labels.
+
+    Candidates are quantiles of each metric, plus None (bound disabled). Starts from (and on ties keeps)
+    `start_thresholds`. Returns (thresholds, balanced_accuracy).
+    """
+    from sklearn.metrics import balanced_accuracy_score
+
+    thresholds = {m: dict(t) for m, t in start_thresholds.items() if m in metrics.columns}
+
+    def score(t):
+        return balanced_accuracy_score(human_labels, bombcell_noise_labels(metrics, t))
+
+    best = score(thresholds)
+    for _ in range(n_passes):
+        improved = False
+        for metric in thresholds:
+            values = metrics[metric].to_numpy(dtype=float)
+            if thresholds[metric].get("abs", False):
+                values = np.abs(values)
+            values = values[np.isfinite(values)]
+            if len(values) == 0:
+                continue
+            quantiles = np.unique(np.quantile(values, np.linspace(0, 1, n_candidates)))
+            candidates = [float(q) for q in quantiles] + [None]
+            for side in ("greater", "less"):
+                for candidate in candidates:
+                    trial = copy.deepcopy(thresholds)
+                    trial[metric][side] = candidate
+                    trial_score = score(trial)
+                    if trial_score > best:
+                        best, thresholds, improved = trial_score, trial, True
+        if not improved:
+            break
+    return thresholds, best

@@ -16,7 +16,12 @@ import matplotlib.pyplot as plt
 
 from aind_data_access_api.document_db import MetadataDbClient
 
-from utils import get_all_ecephys_derived, list_postprocessed_zarr_folders
+from utils import (
+    get_all_ecephys_derived,
+    list_postprocessed_zarr_folders,
+    bombcell_noise_labels,
+    tune_bombcell_noise_thresholds,
+)
 
 
 warnings.filterwarnings("ignore", message=".*older version of spikeinterface.*")
@@ -234,10 +239,29 @@ def run() -> None:
     oof_ints = cross_val_predict(clone(best_model), metrics_full_f, y_full, groups=groups_full, cv=cv)
     new_labels_full = np.array([label_conversion[l] for l in oof_ints])
 
+    print("Tuning Bombcell noise thresholds with session-grouped cross-validation")
+    default_noise_thresholds = sc.bombcell_get_default_thresholds()["noise"]
+    bombcell_default_labels = bombcell_noise_labels(metrics_filt, default_noise_thresholds)
+    bombcell_tuned_labels = np.empty(len(human_labels_full), dtype="U10")
+    for train_idx, test_idx in cv.split(metrics_filt, groups=groups_full):  # same folds as cross_val_predict
+        fold_thresholds, _ = tune_bombcell_noise_thresholds(
+            metrics_filt.iloc[train_idx], human_labels_full[train_idx], default_noise_thresholds
+        )
+        bombcell_tuned_labels[test_idx] = bombcell_noise_labels(metrics_filt.iloc[test_idx], fold_thresholds)
+    tuned_noise_thresholds, train_score = tune_bombcell_noise_thresholds(
+        metrics_filt, human_labels_full, default_noise_thresholds
+    )
+    print(f"\tTuned noise thresholds (balanced accuracy on all units {train_score:.3f}): {tuned_noise_thresholds}")
+    bombcell_thresholds = sc.bombcell_get_default_thresholds()
+    bombcell_thresholds["noise"] = tuned_noise_thresholds
+    (results_folder / "bombcell_thresholds.json").write_text(json.dumps(bombcell_thresholds, indent=2))
+
     known = original_labels_full != "unknown"
     predictions = {
         "original": (human_labels_full[known], original_labels_full[known]),
         "new": (human_labels_full, new_labels_full),
+        "bombcell_default": (human_labels_full, bombcell_default_labels),
+        "bombcell_tuned": (human_labels_full, bombcell_tuned_labels),
     }
 
     cv_results = dict(n_probes=n_groups, n_units=len(y_full), n_curators=len(curators_used), n_folds=cv.n_splits,
