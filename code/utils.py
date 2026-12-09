@@ -68,6 +68,32 @@ def get_all_ecephys_derived(
     return responses_filt
 
 
+NP1_PART_NUMBERS = {"NP1000", "NP1001", "PRB_1_4_0480_1", "PRB_1_4_0480_1_C", "PRB_1_2_0480_2"}
+
+
+def probe_family(model):
+    """'NP1.0' or 'NP2.0' from a DocDB probe_model or a probeinterface part number. None for any other probe."""
+    if model is None:
+        return None
+    if model.startswith("Neuropixels 1.0") or model in NP1_PART_NUMBERS:
+        return "NP1.0"
+    # NP20xx: single shank (NP2000/3/4), multi shank (NP2010/13/14) and quad base (NP2020/21)
+    if model.startswith(("Neuropixels 2.0", "NP20", "PRB2_")):
+        return "NP2.0"
+    return None
+
+
+def get_probe_model(record, stream):
+    """Probe model from the DocDB instrument for the probe whose name (case/space-insensitive) is in `stream`."""
+    stream = stream.replace(" ", "").lower()
+    for component in (record.get("instrument") or {}).get("components", []):
+        for probe in component.get("probes") or []:
+            name = (probe.get("name") or "").replace(" ", "").lower()
+            if probe.get("object_type") == "Ephys probe" and name and name in stream:
+                return probe.get("probe_model")
+    return None
+
+
 def bombcell_noise_labels(metrics, noise_thresholds):
     """Label units "noise"/"neural" with only the Bombcell noise section (missing metrics are skipped)."""
     from spikeinterface.curation import bombcell_label_units

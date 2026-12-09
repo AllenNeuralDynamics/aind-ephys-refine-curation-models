@@ -16,8 +16,13 @@ Both are scored on held-out probes and compared against the automated labels tha
    so `removed`, `merges` and `splits` are ignored. Probes are skipped when fewer than 10% of units are labeled
    (`MIN_LABELS_FRACTION`), or when 80% or more of the existing automated labels are `noise`
    (`MAX_ORIGINAL_NOISE_FRACTION`), since those are bad sessions. Probes without `spike_amplitudes` or
-   `amplitude_scalings` are also skipped, because `noise_cutoff` cannot be computed for them. Curator emails from old data-portal versions are
-   mapped to full names with `CURATOR_NAME_MAP`.
+   `amplitude_scalings` are also skipped, because `noise_cutoff` cannot be computed for them. Curator emails from old
+   data-portal versions are mapped to full names with `CURATOR_NAME_MAP`.
+   - **Probe type.** Taken from the analyzer's probe `model_name` (a part number such as `NP2014`). When that is
+     empty, which is true for most older runs, it comes from the probe in the DocDB `instrument` whose name matches
+     the stream (for example `Neuropixels 2.0 (Multi Shank)`).
+   - **Kept probes.** Only `NP1.0` and `NP2.0` probes are kept, where every NP2.0 variant counts as `NP2.0`. Other
+     probes (Opto, UHD, NHP) and probes with no known model are skipped.
 3. **Gather metrics.** Uses the quality metrics stored on each analyzer. Template metrics are always recomputed with
    the pipeline's parameters, so every probe has the same names and settings. `noise_cutoff` and `noise_ratio` are
    computed when missing. `sd_ratio` needs the recording, so it is not recomputed. Only metrics present for every
@@ -27,12 +32,13 @@ Both are scored on held-out probes and compared against the automated labels tha
 5. **Tune Bombcell noise thresholds.** Starting from the SI defaults, adjusts each noise-metric bound (or switches it
    off) to maximize balanced accuracy against the human labels.
 6. **Evaluate.** Uses session-grouped cross-validation (`N_CV_FOLDS`, default 5) for both models, so a probe is never
-   in both train and test. It compares four labelings against the human labels:
+   in both train and test. It compares five labelings against the human labels:
 
    | Name | Labels |
    |---|---|
-   | `original` | Automated labels already on the analyzer (`unitrefine_label` or `decoder_label`) |
-   | `new` | Retrained UnitRefine model, out-of-fold |
+   | `unitrefine_default` | Automated labels already on the analyzer (`unitrefine_label` or `decoder_label`) |
+   | `unitrefine_tuned` | Retrained UnitRefine model, out-of-fold |
+   | `unitrefine_tuned_by_type` | Same folds, but each probe type is predicted by a model trained only on that type. A type with fewer than `MIN_TRAIN_PROBES_PER_TYPE` training probes keeps the `unitrefine_tuned` prediction. Evaluation only: these models are not saved |
    | `bombcell_default` | Bombcell with default noise thresholds |
    | `bombcell_tuned` | Bombcell with tuned noise thresholds, out-of-fold |
 
@@ -46,13 +52,14 @@ Both are scored on held-out probes and compared against the automated labels tha
 | `allen_noise_neural/model_info.json` | Metric parameters, requirements, label conversion |
 | `allen_noise_neural/training_data.csv`, `labels.csv` | Training metrics and labels |
 | `allen_noise_neural/model_accuracies.csv` | Hyperparameter search results from `train_model` (unit-level split) |
-| `allen_noise_neural/cv_results.json` | Unit, probe and curator counts, plus grouped-CV accuracy and balanced accuracy for all four labelings |
+| `allen_noise_neural/cv_results.json` | Unit, probe and curator counts, probes per type, plus grouped-CV accuracy and balanced accuracy for all five labelings |
 | `allen_noise_neural/README.md` | Model card (written only when uploading) |
 | `bombcell_thresholds.json` | Full Bombcell thresholds: tuned `noise` section, default `mua` and `non-somatic` |
-| `{original,new,bombcell_default,bombcell_tuned}.pdf` | Confusion matrices vs human labels |
-| `per_curator_results.csv` | Per curator: probe, unit and noise counts, plus accuracy and balanced accuracy for all four labelings |
-| `per_curator.pdf` | Accuracy and balanced accuracy per curator, `original` (pre) vs `new` (post) |
-| `curation_entries.csv` | Every human curation entry found (curator, date, counts) |
+| `{unitrefine_default,unitrefine_tuned,unitrefine_tuned_by_type,bombcell_default,bombcell_tuned}.pdf` | Confusion matrices vs human labels |
+| `per_curator_results.csv`, `per_probe_type_results.csv` | Per curator or probe type: probe, unit and noise counts, plus accuracy and balanced accuracy for all five labelings |
+| `per_curator.pdf` | Accuracy and balanced accuracy per curator, `unitrefine_default` (pre) vs `unitrefine_tuned` (post) |
+| `per_probe_type.pdf` | Same per probe type, plus `unitrefine_tuned_by_type` |
+| `curation_entries.csv` | Every human curation entry found (curator, date, counts, DocDB probe model) |
 
 The model folder is `allen_noise_neural[_<suffix>]_<YYYY-MM-DD>/`, with the run date.
 
@@ -109,6 +116,7 @@ These are constants at the top of `code/run_capsule.py`:
 | `N_CV_FOLDS` | `5` | Folds for session-grouped cross-validation |
 | `MIN_LABELS_FRACTION` | `0.1` | Minimum fraction of labeled units for a probe to be used |
 | `MAX_ORIGINAL_NOISE_FRACTION` | `0.8` | Probes with at least this fraction of automated `noise` labels are skipped |
+| `MIN_TRAIN_PROBES_PER_TYPE` | `4` | Minimum training probes of a type to fit a per-type model in a fold |
 | `CURATOR_NAME_MAP` | see code | Curator email (part before `@`) to full name |
 
 ## Caveats

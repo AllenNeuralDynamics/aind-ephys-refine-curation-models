@@ -24,6 +24,8 @@ from utils import (
     list_postprocessed_zarr_folders,
     bombcell_noise_labels,
     tune_bombcell_noise_thresholds,
+    get_probe_model,
+    probe_family,
 )
 
 
@@ -59,6 +61,7 @@ results_folder = Path("../results")
 
 MIN_LABELS_FRACTION = 0.1
 MAX_ORIGINAL_NOISE_FRACTION = 0.8  # probes whose automated labels are mostly noise are bad sessions: skipped
+MIN_TRAIN_PROBES_PER_TYPE = 4  # per-probe-type models are only trained with at least this many training probes
 
 parser = argparse.ArgumentParser(description="Retrain UnitRefine and Bombcell curation models from manual curations")
 parser.add_argument(
@@ -110,7 +113,8 @@ def run() -> None:
             history = c.get("curation_history", [])
             if len(history) > 1:
                 stream = c["name"].split(" - ")[1]
-                print(f"Found curation for: {session} - stream: {stream}")
+                docdb_probe_model = get_probe_model(r, stream)
+                print(f"Found curation for: {session} - stream: {stream} - DocDB probe model: {docdb_probe_model}")
                 latest_curation = history[-1]
                 latest_value_dict = json.loads(c["value"][-1])
                 manual_labels = latest_value_dict.get("manual_labels")
@@ -120,7 +124,7 @@ def run() -> None:
 
                 print(f"\tLatest curation from: {latest_curation['curator']} on {latest_curation['timestamp']}")
                 print(f"\tLatest value: # labels {len(manual_labels)} -- # removed {len(removed)} -- # merges {len(merges)} -- # splits {len(splits)}")
-                d = dict(session_name=session, curation_name=c["name"], stream=stream, curation=latest_value_dict, location=r["location"], curator=curator_name(latest_curation["curator"]))
+                d = dict(session_name=session, curation_name=c["name"], stream=stream, curation=latest_value_dict, location=r["location"], curator=curator_name(latest_curation["curator"]), docdb_probe_model=docdb_probe_model)
                 probes_with_human_curation.append(d)
 
                 # --- every curation entry for the CSV ---
@@ -137,6 +141,7 @@ def run() -> None:
                         curation_name=c["name"],
                         entry_index=index,
                         curator=curator_name(entry.get("curator")),
+                        docdb_probe_model=docdb_probe_model,
                         date=entry.get("timestamp"),
                         n_labels=len(value_dict.get("manual_labels") or []),
                         n_removed=len(value_dict.get("removed") or []),
@@ -156,6 +161,7 @@ def run() -> None:
     original_label_list = []
     groups_list = []
     curators_list = []
+    probe_types_list = []
 
     for p in probes_with_human_curation:
         loc = p["location"]
@@ -185,6 +191,13 @@ def run() -> None:
                 # noise_cutoff needs amplitudes: without them the metric would be dropped for every probe
                 print("\t\tSkipping - no spike_amplitudes/amplitude_scalings")
                 continue
+            # analyzer model_name is often empty (older runs, ND_Ephys.5 DocDB entries lack probes): fall back to DocDB
+            probe_model = analyzer.get_probegroup().probes[0].model_name or p["docdb_probe_model"]
+            probe_type = probe_family(probe_model)
+            if probe_type is None:
+                print(f"\t\tSkipping - probe model {probe_model} is not Neuropixels 1.0/2.0")
+                continue
+            print(f"\t\tProbe: {probe_model} -> {probe_type}")
             if "unitrefine_label" in analyzer.get_sorting_property_keys():
                 original_labels = analyzer.get_sorting_property("unitrefine_label").astype("U10")
                 original_labels[original_labels != "noise"] = "neural"
@@ -217,6 +230,7 @@ def run() -> None:
             metric_list.append(metrics)
             groups_list.append([f"{session_name}_{stream}"] * len(metrics))
             curators_list.append([curator] * len(metrics))
+            probe_types_list.append([probe_type] * len(metrics))
 
             labels = ["neural"] * analyzer.get_num_units()
             for label_entry in p["curation"]["manual_labels"]:
@@ -271,6 +285,7 @@ def run() -> None:
     y_full = np.array([class_to_int[l] for l in human_labels_full])
     groups_full = np.concatenate(groups_list)
     curators_full = np.concatenate(curators_list)
+    probe_types_full = np.concatenate(probe_types_list)
     n_groups = len(np.unique(groups_full))
     assert len(groups_full) == len(y_full) == len(metrics_full_f)
     # Out-of-fold predictions: each probe is predicted by a model that never saw it.
@@ -278,6 +293,20 @@ def run() -> None:
     cv = GroupKFold(n_splits=min(N_CV_FOLDS, n_groups))
     oof_ints = cross_val_predict(clone(best_model), metrics_full_f, y_full, groups=groups_full, cv=cv)
     new_labels_full = np.array([label_conversion[l] for l in oof_ints])
+
+    print("Evaluating probe-type-specific models on the same folds")
+    new_by_type_labels = new_labels_full.copy()  # types with too few training probes keep the global prediction
+    by_type_model = np.zeros(len(y_full), dtype=bool)
+    for train_idx, test_idx in cv.split(metrics_full_f, groups=groups_full):
+        for probe_type in np.unique(probe_types_full[test_idx]):
+            tr = train_idx[probe_types_full[train_idx] == probe_type]
+            te = test_idx[probe_types_full[test_idx] == probe_type]
+            if len(np.unique(groups_full[tr])) < MIN_TRAIN_PROBES_PER_TYPE:
+                continue
+            type_model = clone(best_model).fit(metrics_full_f.iloc[tr], y_full[tr])
+            new_by_type_labels[te] = [label_conversion[l] for l in type_model.predict(metrics_full_f.iloc[te])]
+            by_type_model[te] = True
+    print(f"\t{by_type_model.sum()}/{len(y_full)} units predicted by a probe-type-specific model")
 
     print("Tuning Bombcell noise thresholds with session-grouped cross-validation")
     default_noise_thresholds = sc.bombcell_get_default_thresholds()["noise"]
@@ -300,12 +329,15 @@ def run() -> None:
     predictions = {
         "unitrefine_default": (human_labels_full[known], original_labels_full[known]),
         "unitrefine_tuned": (human_labels_full, new_labels_full),
+        "unitrefine_tuned_by_type": (human_labels_full, new_by_type_labels),
         "bombcell_default": (human_labels_full, bombcell_default_labels),
         "bombcell_tuned": (human_labels_full, bombcell_tuned_labels),
     }
 
     cv_results = dict(n_probes=n_groups, n_units=len(y_full), n_curators=len(np.unique(curators_full)), n_folds=cv.n_splits,
-                      class_counts={l: int(c) for l, c in zip(human_labels_unique, human_counts_unique)})
+                      class_counts={l: int(c) for l, c in zip(human_labels_unique, human_counts_unique)},
+                      probe_type_counts={t: len(np.unique(groups_full[probe_types_full == t])) for t in np.unique(probe_types_full)},
+                      n_units_by_type_model=int(by_type_model.sum()))
     for prediction_name, (human, labels) in predictions.items():
         conf_matrix = confusion_matrix(human, labels, labels=classes)
         balanced_accuracy = balanced_accuracy_score(human, labels)
@@ -327,42 +359,55 @@ def run() -> None:
         fig.suptitle(f"Balanced Accuracy: {balanced_accuracy:.3f} - Accuracy: {accuracy:.3f}")
         fig.savefig(results_folder / f"{prediction_name}.pdf")
 
-    # Per-curator scores
+    # Per-curator and per-probe-type scores
     units_df = pd.DataFrame(dict(
-        curator=curators_full, probe=groups_full, human=human_labels_full, original=original_labels_full,
-        new=new_labels_full, bombcell_default=bombcell_default_labels, bombcell_tuned=bombcell_tuned_labels,
+        curator=curators_full, probe_type=probe_types_full, probe=groups_full, human=human_labels_full,
+        unitrefine_default=original_labels_full, unitrefine_tuned=new_labels_full,
+        unitrefine_tuned_by_type=new_by_type_labels, bombcell_default=bombcell_default_labels,
+        bombcell_tuned=bombcell_tuned_labels,
     ))
-    curator_rows = []
-    for curator, df in units_df.groupby("curator"):
-        row = dict(curator=curator, n_probes=df["probe"].nunique(), n_units=len(df), n_noise=int((df["human"] == "noise").sum()))
-        for prediction_name in predictions:
-            df_known = df[df[prediction_name] != "unknown"]
-            if len(df_known) == 0:
-                row[f"accuracy_{prediction_name}"] = row[f"balanced_accuracy_{prediction_name}"] = np.nan
-                continue
-            row[f"accuracy_{prediction_name}"] = accuracy_score(df_known["human"], df_known[prediction_name])
-            row[f"balanced_accuracy_{prediction_name}"] = balanced_accuracy_score(df_known["human"], df_known[prediction_name])
-        curator_rows.append(row)
-    curator_df = pd.DataFrame(curator_rows).set_index("curator")
-    curator_df.to_csv(results_folder / "per_curator_results.csv", float_format="%.4f")
-    print(curator_df.to_string(float_format="%.3f"))
+    # pre (default) vs post (tuned) bars; colors from the dataviz palette (CVD-validated)
+    plot_names = {
+        "unitrefine_default": "pre (default)",
+        "unitrefine_tuned": "post (tuned)",
+        "unitrefine_tuned_by_type": "post (tuned per probe type)",
+    }
+    plot_colors = ["#257de0", "#f47230", "#00b894"]
+    plot_labelings = {
+        "curator": ["unitrefine_default", "unitrefine_tuned"],
+        "probe_type": ["unitrefine_default", "unitrefine_tuned", "unitrefine_tuned_by_type"],
+    }
+    for key, labelings in plot_labelings.items():
+        group_rows = []
+        for group, df in units_df.groupby(key):
+            row = {key: group, "n_probes": df["probe"].nunique(), "n_units": len(df), "n_noise": int((df["human"] == "noise").sum())}
+            for prediction_name in predictions:
+                df_known = df[df[prediction_name] != "unknown"]
+                if len(df_known) == 0:
+                    row[f"accuracy_{prediction_name}"] = row[f"balanced_accuracy_{prediction_name}"] = np.nan
+                    continue
+                row[f"accuracy_{prediction_name}"] = accuracy_score(df_known["human"], df_known[prediction_name])
+                row[f"balanced_accuracy_{prediction_name}"] = balanced_accuracy_score(df_known["human"], df_known[prediction_name])
+            group_rows.append(row)
+        group_df = pd.DataFrame(group_rows).set_index(key)
+        group_df.to_csv(results_folder / f"per_{key}_results.csv", float_format="%.4f")
+        print(group_df.to_string(float_format="%.3f"))
 
-    # pre (original) vs post (new) per curator; colors from the dataviz palette (CVD-validated)
-    fig, axs = plt.subplots(nrows=2, sharex=True, figsize=(max(6, len(curator_df)), 7))
-    tick_labels = [f"{c}\n({n} probes)" for c, n in zip(curator_df.index, curator_df["n_probes"])]
-    for ax, score in zip(axs, ["accuracy", "balanced_accuracy"]):
-        plot_df = curator_df[[f"{score}_original", f"{score}_new"]].set_axis(["pre (original)", "post (new)"], axis=1)
-        plot_df.plot.bar(ax=ax, color=["#257de0", "#f47230"], width=0.7, edgecolor="white", linewidth=1, legend=False)
-        ax.set_ylabel(score.replace("_", " "))
-        ax.set_ylim(0, 1)
-        ax.grid(axis="y", color="#e0e0e0", linewidth=0.8)
-        ax.set_axisbelow(True)
-        ax.spines[["top", "right"]].set_visible(False)
-    axs[-1].set_xticks(range(len(curator_df)), tick_labels, rotation=45, ha="right")
-    axs[-1].set_xlabel("")
-    fig.legend(*axs[0].get_legend_handles_labels(), loc="upper center", ncol=2, frameon=False)
-    fig.tight_layout(rect=(0, 0, 1, 0.95))
-    fig.savefig(results_folder / "per_curator.pdf")
+        fig, axs = plt.subplots(nrows=2, sharex=True, figsize=(max(6, len(group_df) * len(labelings) / 2), 7))
+        tick_labels = [f"{g}\n({n} probes)" for g, n in zip(group_df.index, group_df["n_probes"])]
+        for ax, score in zip(axs, ["accuracy", "balanced_accuracy"]):
+            plot_df = group_df[[f"{score}_{l}" for l in labelings]].set_axis([plot_names[l] for l in labelings], axis=1)
+            plot_df.plot.bar(ax=ax, color=plot_colors[:len(labelings)], width=0.7, edgecolor="white", linewidth=1, legend=False)
+            ax.set_ylabel(score.replace("_", " "))
+            ax.set_ylim(0, 1)
+            ax.grid(axis="y", color="#e0e0e0", linewidth=0.8)
+            ax.set_axisbelow(True)
+            ax.spines[["top", "right"]].set_visible(False)
+        axs[-1].set_xticks(range(len(group_df)), tick_labels, rotation=45, ha="right")
+        axs[-1].set_xlabel("")
+        fig.legend(*axs[0].get_legend_handles_labels(), loc="upper center", ncol=len(labelings), frameon=False)
+        fig.tight_layout(rect=(0, 0, 1, 0.94))
+        fig.savefig(results_folder / f"per_{key}.pdf")
 
     print("Refitting best pipeline on all data")
     best_model.fit(metrics_full_f, y_full)
@@ -410,10 +455,10 @@ labels = model_based_label_units(
 
 Session-grouped {cv.n_splits}-fold cross-validation (no probe in both train and test):
 
-- Balanced accuracy (this model): {cv_results["balanced_accuracy_new"]:.3f}
-- Balanced accuracy (previous automated labels): {cv_results["balanced_accuracy_original"]:.3f}
-- Accuracy (this model): {cv_results["accuracy_new"]:.3f}
-- Accuracy (previous automated labels): {cv_results["accuracy_original"]:.3f}
+- Balanced accuracy (this model): {cv_results["balanced_accuracy_unitrefine_tuned"]:.3f}
+- Balanced accuracy (previous automated labels): {cv_results["balanced_accuracy_unitrefine_default"]:.3f}
+- Accuracy (this model): {cv_results["accuracy_unitrefine_tuned"]:.3f}
+- Accuracy (previous automated labels): {cv_results["accuracy_unitrefine_default"]:.3f}
 
 The final model is refit on all units.
 """
