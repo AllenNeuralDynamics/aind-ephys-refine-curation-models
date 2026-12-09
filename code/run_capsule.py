@@ -162,6 +162,9 @@ def run() -> None:
     groups_list = []
     curators_list = []
     probe_types_list = []
+    paths_list = []
+    unit_ids_list = []  # flat list of native unit ids (int or str), kept as-is for units_flipped.json
+    probes_used_rows = []
 
     for p in probes_with_human_curation:
         loc = p["location"]
@@ -198,11 +201,10 @@ def run() -> None:
                 print(f"\t\tSkipping - probe model {probe_model} is not Neuropixels 1.0/2.0")
                 continue
             print(f"\t\tProbe: {probe_model} -> {probe_type}")
-            if "unitrefine_label" in analyzer.get_sorting_property_keys():
-                original_labels = analyzer.get_sorting_property("unitrefine_label").astype("U10")
-                original_labels[original_labels != "noise"] = "neural"
-            elif "decoder_label" in analyzer.get_sorting_property_keys():
-                original_labels = analyzer.get_sorting_property("decoder_label").astype("U10")
+            property_keys = analyzer.get_sorting_property_keys()
+            default_label_source = next((k for k in ("unitrefine_label", "decoder_label") if k in property_keys), None)
+            if default_label_source is not None:
+                original_labels = analyzer.get_sorting_property(default_label_source).astype("U10")
                 original_labels[original_labels != "noise"] = "neural"
             else:
                 print(f"Unit refine labels not found", analyzer.get_sorting_property_keys())
@@ -228,7 +230,10 @@ def run() -> None:
                 metrics["noise_cutoff"] = pd.Series(noise_cutoffs.noise_cutoff)
                 metrics["noise_ratio"] = pd.Series(noise_cutoffs.noise_ratio)
             metric_list.append(metrics)
-            groups_list.append([f"{session_name}_{stream}"] * len(metrics))
+            probe_key = f"{session_name}_{stream}"
+            groups_list.append([probe_key] * len(metrics))
+            paths_list.append([postprocessed_folder] * len(metrics))
+            unit_ids_list.extend(analyzer.unit_ids.tolist())
             curators_list.append([curator] * len(metrics))
             probe_types_list.append([probe_type] * len(metrics))
 
@@ -240,6 +245,12 @@ def run() -> None:
                 if quality_label[0] == "noise":
                     labels[unit_index] = "noise"
             labels_list.append(labels)
+            probes_used_rows.append(dict(
+                probe=probe_key, session_name=session_name, stream=stream, path=postprocessed_folder, curator=curator,
+                probe_model=probe_model, probe_type=probe_type, default_label_source=default_label_source,
+                n_units=len(labels), n_manual_labels=num_labels, n_noise_human=labels.count("noise"),
+                n_noise_unitrefine_default=int(np.sum(original_labels == "noise")),
+            ))
             labels_unique, counts_unique = np.unique(labels, return_counts=True)
             print(f"\t\tLabels: {[(l, c) for l, c in zip(labels_unique, counts_unique)]}")
     
@@ -361,7 +372,8 @@ def run() -> None:
 
     # Per-curator and per-probe-type scores
     units_df = pd.DataFrame(dict(
-        curator=curators_full, probe_type=probe_types_full, probe=groups_full, human=human_labels_full,
+        curator=curators_full, probe_type=probe_types_full, probe=groups_full, path=np.concatenate(paths_list),
+        unit_id=unit_ids_list, human=human_labels_full,
         unitrefine_default=original_labels_full, unitrefine_tuned=new_labels_full,
         unitrefine_tuned_by_type=new_by_type_labels, bombcell_default=bombcell_default_labels,
         bombcell_tuned=bombcell_tuned_labels,
@@ -408,6 +420,20 @@ def run() -> None:
         fig.legend(*axs[0].get_legend_handles_labels(), loc="upper center", ncol=len(labelings), frameon=False)
         fig.tight_layout(rect=(0, 0, 1, 0.94))
         fig.savefig(results_folder / f"per_{key}.pdf")
+
+    # Units whose out-of-fold tuned prediction differs from the existing automated label (units without one are skipped)
+    flipped = (units_df["unitrefine_default"] != "unknown") & (units_df["unitrefine_default"] != units_df["unitrefine_tuned"])
+    flipped_correct = flipped & (units_df["unitrefine_tuned"] == units_df["human"])
+    probes_used_df = pd.DataFrame(probes_used_rows).set_index("probe")
+    probes_used_df["n_flipped"] = flipped.groupby(units_df["probe"]).sum()
+    probes_used_df["n_flipped_to_human"] = flipped_correct.groupby(units_df["probe"]).sum()
+    probes_used_df.to_csv(results_folder / "probes_used.csv")
+    units_flipped = {
+        path: df[["unit_id", "human", "unitrefine_default", "unitrefine_tuned"]].to_dict(orient="records")
+        for path, df in units_df[flipped].groupby("path")
+    }
+    (results_folder / "units_flipped.json").write_text(json.dumps(units_flipped, indent=2))
+    print(f"{flipped.sum()} units flipped from unitrefine_default to unitrefine_tuned ({flipped_correct.sum()} now match the human label)")
 
     print("Refitting best pipeline on all data")
     best_model.fit(metrics_full_f, y_full)

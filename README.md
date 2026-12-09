@@ -60,6 +60,8 @@ Both are scored on held-out probes and compared against the automated labels tha
 | `per_curator.pdf` | Accuracy and balanced accuracy per curator, `unitrefine_default` (pre) vs `unitrefine_tuned` (post) |
 | `per_probe_type.pdf` | Same per probe type, plus `unitrefine_tuned_by_type` |
 | `curation_entries.csv` | Every human curation entry found (curator, date, counts, DocDB probe model) |
+| `probes_used.csv` | Every probe used for training after all filters: session, stream, analyzer S3 path, curator, probe model and type, label source, unit/label/noise counts, and how many units flipped |
+| `units_flipped.json` | Per analyzer S3 path, the units whose `unitrefine_tuned` (out-of-fold) label differs from `unitrefine_default`, with the human label: `{path: [{unit_id, human, unitrefine_default, unitrefine_tuned}, ...]}` |
 
 The model folder is `allen_noise_neural[_<suffix>]_<YYYY-MM-DD>/`, with the run date.
 
@@ -89,6 +91,21 @@ Add a Code Ocean secret that exposes `HF_TOKEN` as an environment variable. The 
 `AllenInstitute/UnitRefine_noise_neural_classifier[_<suffix>]_<YYYY-MM-DD>`, so each run date gets its own repo. It
 uploads the whole model folder, including the training metrics and labels. The run stops at the start if
 `--upload-model true` is given without `HF_TOKEN`.
+
+### Inspecting flipped units
+
+`code/view_flipped_units.py` opens [spikeinterface-gui](https://github.com/SpikeInterface/spikeinterface-gui) on the
+units in `units_flipped.json` (needs `pip install spikeinterface-gui` and access to the AIND S3 buckets):
+
+```bash
+cd code
+python view_flipped_units.py                       # list probes with flipped units
+python view_flipped_units.py --probe 3 --mode web  # open probe 3 (index or S3 path); --mode desktop|web
+```
+
+It loads that analyzer, keeps only the flipped units, and adds `human`, `unitrefine_default` and `unitrefine_tuned`
+as columns in the unit table. A `fixed_by_retrain` column is `True` when the retrained label now matches the
+curator, and `False` when the retrain broke a label the old model had right.
 
 ## Using the results
 
