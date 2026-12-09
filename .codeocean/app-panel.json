@@ -1,0 +1,26 @@
+{
+	"version": 1,
+	"named_parameters": true,
+	"parameters": [
+		{
+			"id": "1LjepwNGHjDY9KKC",
+			"name": "Model suffix",
+			"param_name": "model-suffix",
+			"description": "The suffix to append to the model name",
+			"type": "text",
+			"value_type": "string"
+		},
+		{
+			"id": "M10I8MUr3568DP6y",
+			"name": "Upload model",
+			"param_name": "upload-model",
+			"type": "list",
+			"value_type": "string",
+			"default_value": "false",
+			"extra_data": [
+				"false",
+				"true"
+			]
+		}
+	]
+}
