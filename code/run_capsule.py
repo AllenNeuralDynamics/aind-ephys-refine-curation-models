@@ -9,13 +9,9 @@ import warnings
 
 import spikeinterface as si
 import spikeinterface.curation as sc
-from spikeinterface.curation.model_based_curation import _format_metric_dataframe
-from sklearn.base import clone
 from spikeinterface.metrics.quality import compute_noise_cutoffs
-from sklearn.metrics import confusion_matrix, balanced_accuracy_score, accuracy_score
-from sklearn.model_selection import GroupKFold, cross_val_predict
+from sklearn.metrics import balanced_accuracy_score, accuracy_score
 from skops.io import dump
-import matplotlib.pyplot as plt
 
 from aind_data_access_api.document_db import MetadataDbClient
 
@@ -24,9 +20,12 @@ from utils import (
     list_postprocessed_zarr_folders,
     bombcell_noise_labels,
     tune_bombcell_noise_thresholds,
+    cross_validated_labels,
+    unitrefine_default_labels,
     get_probe_model,
     probe_family,
 )
+from plot_results import plot
 
 
 warnings.filterwarnings("ignore", message=".*older version of spikeinterface.*")
@@ -78,7 +77,9 @@ parser.add_argument(
 def run() -> None:
     args = parser.parse_args()
     suffix = (f"_{args.model_suffix}" if args.model_suffix else "") + f"_{date.today().isoformat()}"
-    model_folder = results_folder / f"allen_noise_neural{suffix}"
+    for family in ("unitrefine", "bombcell"):
+        (results_folder / family).mkdir(parents=True, exist_ok=True)
+    model_folder = results_folder / "unitrefine" / f"allen_noise_neural{suffix}"
     hf_repo_id = f"{HF_REPO_ID}{suffix}"
     upload_model = args.upload_model == "true"
     hf_token = os.getenv("HF_TOKEN")
@@ -201,14 +202,9 @@ def run() -> None:
                 print(f"\t\tSkipping - probe model {probe_model} is not Neuropixels 1.0/2.0")
                 continue
             print(f"\t\tProbe: {probe_model} -> {probe_type}")
-            property_keys = analyzer.get_sorting_property_keys()
-            default_label_source = next((k for k in ("unitrefine_label", "decoder_label") if k in property_keys), None)
-            if default_label_source is not None:
-                original_labels = analyzer.get_sorting_property(default_label_source).astype("U10")
-                original_labels[original_labels != "noise"] = "neural"
-            else:
+            original_labels, default_label_source = unitrefine_default_labels(analyzer)
+            if default_label_source is None:
                 print(f"Unit refine labels not found", analyzer.get_sorting_property_keys())
-                original_labels = np.array(["unknown"] * analyzer.get_num_units(), dtype="U10")
             noise_fraction = np.mean(original_labels == "noise")
             if noise_fraction >= MAX_ORIGINAL_NOISE_FRACTION:
                 print(f"\t\tSkipping - bad session: {noise_fraction:.0%} of units have automated noise labels")
@@ -285,56 +281,28 @@ def run() -> None:
     )
     best_model = trainer.best_pipeline
     label_conversion = trainer.label_conversion
-    classes = [label_conversion[k] for k in sorted(label_conversion)]
 
-    print("Evaluating new model with session-grouped cross-validation")
     metrics_filt = metrics_full.drop(columns=list(left_out))
-    expected = best_model.feature_names_in_  # Pipeline exposes this from the first step
-    metrics_full_f = _format_metric_dataframe(metrics_filt)
-    metrics_full_f = metrics_full_f[expected]  # reorder (and will KeyError if any are missing)
-    class_to_int = {v: k for k, v in label_conversion.items()}
-    y_full = np.array([class_to_int[l] for l in human_labels_full])
     groups_full = np.concatenate(groups_list)
     curators_full = np.concatenate(curators_list)
     probe_types_full = np.concatenate(probe_types_list)
     n_groups = len(np.unique(groups_full))
-    assert len(groups_full) == len(y_full) == len(metrics_full_f)
-    # Out-of-fold predictions: each probe is predicted by a model that never saw it.
-    # Hyperparameters were tuned by train_model on unit-level splits, so this is still slightly optimistic.
-    cv = GroupKFold(n_splits=min(N_CV_FOLDS, n_groups))
-    oof_ints = cross_val_predict(clone(best_model), metrics_full_f, y_full, groups=groups_full, cv=cv)
-    new_labels_full = np.array([label_conversion[l] for l in oof_ints])
-
-    print("Evaluating probe-type-specific models on the same folds")
-    new_by_type_labels = new_labels_full.copy()  # types with too few training probes keep the global prediction
-    by_type_model = np.zeros(len(y_full), dtype=bool)
-    for train_idx, test_idx in cv.split(metrics_full_f, groups=groups_full):
-        for probe_type in np.unique(probe_types_full[test_idx]):
-            tr = train_idx[probe_types_full[train_idx] == probe_type]
-            te = test_idx[probe_types_full[test_idx] == probe_type]
-            if len(np.unique(groups_full[tr])) < MIN_TRAIN_PROBES_PER_TYPE:
-                continue
-            type_model = clone(best_model).fit(metrics_full_f.iloc[tr], y_full[tr])
-            new_by_type_labels[te] = [label_conversion[l] for l in type_model.predict(metrics_full_f.iloc[te])]
-            by_type_model[te] = True
-    print(f"\t{by_type_model.sum()}/{len(y_full)} units predicted by a probe-type-specific model")
-
-    print("Tuning Bombcell noise thresholds with session-grouped cross-validation")
+    cv_labels, cv, by_type_model, metrics_full_f, y_full = cross_validated_labels(
+        metrics_filt, human_labels_full, groups_full, probe_types_full, best_model, label_conversion,
+        N_CV_FOLDS, MIN_TRAIN_PROBES_PER_TYPE,
+    )
+    new_labels_full = cv_labels["unitrefine_tuned"]
+    new_by_type_labels = cv_labels["unitrefine_tuned_by_type"]
+    bombcell_default_labels = cv_labels["bombcell_default"]
+    bombcell_tuned_labels = cv_labels["bombcell_tuned"]
     default_noise_thresholds = sc.bombcell_get_default_thresholds()["noise"]
-    bombcell_default_labels = bombcell_noise_labels(metrics_filt, default_noise_thresholds)
-    bombcell_tuned_labels = np.empty(len(human_labels_full), dtype="U10")
-    for train_idx, test_idx in cv.split(metrics_filt, groups=groups_full):  # same folds as cross_val_predict
-        fold_thresholds, _ = tune_bombcell_noise_thresholds(
-            metrics_filt.iloc[train_idx], human_labels_full[train_idx], default_noise_thresholds
-        )
-        bombcell_tuned_labels[test_idx] = bombcell_noise_labels(metrics_filt.iloc[test_idx], fold_thresholds)
     tuned_noise_thresholds, train_score = tune_bombcell_noise_thresholds(
         metrics_filt, human_labels_full, default_noise_thresholds
     )
     print(f"\tTuned noise thresholds (balanced accuracy on all units {train_score:.3f}): {tuned_noise_thresholds}")
     bombcell_thresholds = sc.bombcell_get_default_thresholds()
     bombcell_thresholds["noise"] = tuned_noise_thresholds
-    (results_folder / "bombcell_thresholds.json").write_text(json.dumps(bombcell_thresholds, indent=2))
+    (results_folder / "bombcell" / "bombcell_thresholds.json").write_text(json.dumps(bombcell_thresholds, indent=2))
 
     known = original_labels_full != "unknown"
     predictions = {
@@ -350,27 +318,13 @@ def run() -> None:
                       probe_type_counts={t: len(np.unique(groups_full[probe_types_full == t])) for t in np.unique(probe_types_full)},
                       n_units_by_type_model=int(by_type_model.sum()))
     for prediction_name, (human, labels) in predictions.items():
-        conf_matrix = confusion_matrix(human, labels, labels=classes)
         balanced_accuracy = balanced_accuracy_score(human, labels)
         accuracy = accuracy_score(human, labels)
         cv_results[f"balanced_accuracy_{prediction_name}"] = float(balanced_accuracy)
         cv_results[f"accuracy_{prediction_name}"] = float(accuracy)
         print(f"\t{prediction_name}: balanced accuracy {balanced_accuracy:.3f} - accuracy {accuracy:.3f} on {len(human)} units")
 
-        fig, ax = plt.subplots()
-        ax.imshow(conf_matrix)
-        for (index, value) in np.ndenumerate(conf_matrix):
-            # index is (row, col) = (human, predicted); annotate expects (x, y)
-            ax.annotate(str(value), xy=index[::-1], color="white", fontsize="15")
-        ax.set_xlabel('Predicted Label')
-        ax.set_ylabel('Human Label')
-        ax.set_xticks(ticks=range(len(classes)), labels=classes)
-        ax.set_yticks(ticks=range(len(classes)), labels=classes)
-        ax.set_title(f'Predicted {prediction_name} vs Human Label')
-        fig.suptitle(f"Balanced Accuracy: {balanced_accuracy:.3f} - Accuracy: {accuracy:.3f}")
-        fig.savefig(results_folder / f"{prediction_name}.pdf")
-
-    # Per-curator and per-probe-type scores
+    # Per-unit labels: plot_results.py makes every plot and summary table from these, and can be rerun alone
     units_df = pd.DataFrame(dict(
         curator=curators_full, probe_type=probe_types_full, probe=groups_full, path=np.concatenate(paths_list),
         unit_id=unit_ids_list, human=human_labels_full,
@@ -378,62 +332,10 @@ def run() -> None:
         unitrefine_tuned_by_type=new_by_type_labels, bombcell_default=bombcell_default_labels,
         bombcell_tuned=bombcell_tuned_labels,
     ))
-    # pre (default) vs post (tuned) bars; colors from the dataviz palette (CVD-validated)
-    plot_names = {
-        "unitrefine_default": "pre (default)",
-        "unitrefine_tuned": "post (tuned)",
-        "unitrefine_tuned_by_type": "post (tuned per probe type)",
-    }
-    plot_colors = ["#257de0", "#f47230", "#00b894"]
-    plot_labelings = {
-        "curator": ["unitrefine_default", "unitrefine_tuned"],
-        "probe_type": ["unitrefine_default", "unitrefine_tuned", "unitrefine_tuned_by_type"],
-    }
-    for key, labelings in plot_labelings.items():
-        group_rows = []
-        for group, df in units_df.groupby(key):
-            row = {key: group, "n_probes": df["probe"].nunique(), "n_units": len(df), "n_noise": int((df["human"] == "noise").sum())}
-            for prediction_name in predictions:
-                df_known = df[df[prediction_name] != "unknown"]
-                if len(df_known) == 0:
-                    row[f"accuracy_{prediction_name}"] = row[f"balanced_accuracy_{prediction_name}"] = np.nan
-                    continue
-                row[f"accuracy_{prediction_name}"] = accuracy_score(df_known["human"], df_known[prediction_name])
-                row[f"balanced_accuracy_{prediction_name}"] = balanced_accuracy_score(df_known["human"], df_known[prediction_name])
-            group_rows.append(row)
-        group_df = pd.DataFrame(group_rows).set_index(key)
-        group_df.to_csv(results_folder / f"per_{key}_results.csv", float_format="%.4f")
-        print(group_df.to_string(float_format="%.3f"))
-
-        fig, axs = plt.subplots(nrows=2, sharex=True, figsize=(max(6, len(group_df) * len(labelings) / 2), 7))
-        tick_labels = [f"{g}\n({n} probes)" for g, n in zip(group_df.index, group_df["n_probes"])]
-        for ax, score in zip(axs, ["accuracy", "balanced_accuracy"]):
-            plot_df = group_df[[f"{score}_{l}" for l in labelings]].set_axis([plot_names[l] for l in labelings], axis=1)
-            plot_df.plot.bar(ax=ax, color=plot_colors[:len(labelings)], width=0.7, edgecolor="white", linewidth=1, legend=False)
-            ax.set_ylabel(score.replace("_", " "))
-            ax.set_ylim(0, 1)
-            ax.grid(axis="y", color="#e0e0e0", linewidth=0.8)
-            ax.set_axisbelow(True)
-            ax.spines[["top", "right"]].set_visible(False)
-        axs[-1].set_xticks(range(len(group_df)), tick_labels, rotation=45, ha="right")
-        axs[-1].set_xlabel("")
-        fig.legend(*axs[0].get_legend_handles_labels(), loc="upper center", ncol=len(labelings), frameon=False)
-        fig.tight_layout(rect=(0, 0, 1, 0.94))
-        fig.savefig(results_folder / f"per_{key}.pdf")
-
-    # Units whose out-of-fold tuned prediction differs from the existing automated label (units without one are skipped)
-    flipped = (units_df["unitrefine_default"] != "unknown") & (units_df["unitrefine_default"] != units_df["unitrefine_tuned"])
-    flipped_correct = flipped & (units_df["unitrefine_tuned"] == units_df["human"])
-    probes_used_df = pd.DataFrame(probes_used_rows).set_index("probe")
-    probes_used_df["n_flipped"] = flipped.groupby(units_df["probe"]).sum()
-    probes_used_df["n_flipped_to_human"] = flipped_correct.groupby(units_df["probe"]).sum()
-    probes_used_df.to_csv(results_folder / "probes_used.csv")
-    units_flipped = {
-        path: df[["unit_id", "human", "unitrefine_default", "unitrefine_tuned"]].to_dict(orient="records")
-        for path, df in units_df[flipped].groupby("path")
-    }
-    (results_folder / "units_flipped.json").write_text(json.dumps(units_flipped, indent=2))
-    print(f"{flipped.sum()} units flipped from unitrefine_default to unitrefine_tuned ({flipped_correct.sum()} now match the human label)")
+    # json (not csv) keeps native unit ids: int stays int, str stays str
+    (results_folder / "units.json").write_text(json.dumps(units_df.to_dict(orient="records")))
+    pd.DataFrame(probes_used_rows).set_index("probe").to_csv(results_folder / "probes_used.csv")
+    plot(results_folder)
 
     print("Refitting best pipeline on all data")
     best_model.fit(metrics_full_f, y_full)

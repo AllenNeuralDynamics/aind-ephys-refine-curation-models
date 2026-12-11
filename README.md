@@ -48,20 +48,21 @@ Both are scored on held-out probes and compared against the automated labels tha
 
 | File | Content |
 |---|---|
-| `allen_noise_neural/best_model.skops` | UnitRefine pipeline refit on all units |
-| `allen_noise_neural/model_info.json` | Metric parameters, requirements, label conversion |
-| `allen_noise_neural/training_data.csv`, `labels.csv` | Training metrics and labels |
-| `allen_noise_neural/model_accuracies.csv` | Hyperparameter search results from `train_model` (unit-level split) |
-| `allen_noise_neural/cv_results.json` | Unit, probe and curator counts, probes per type, plus grouped-CV accuracy and balanced accuracy for all five labelings |
-| `allen_noise_neural/README.md` | Model card (written only when uploading) |
-| `bombcell_thresholds.json` | Full Bombcell thresholds: tuned `noise` section, default `mua` and `non-somatic` |
-| `{unitrefine_default,unitrefine_tuned,unitrefine_tuned_by_type,bombcell_default,bombcell_tuned}.pdf` | Confusion matrices vs human labels |
-| `per_curator_results.csv`, `per_probe_type_results.csv` | Per curator or probe type: probe, unit and noise counts, plus accuracy and balanced accuracy for all five labelings |
-| `per_curator.pdf` | Accuracy and balanced accuracy per curator, `unitrefine_default` (pre) vs `unitrefine_tuned` (post) |
-| `per_probe_type.pdf` | Same per probe type, plus `unitrefine_tuned_by_type` |
+| `unitrefine/allen_noise_neural/best_model.skops` | UnitRefine pipeline refit on all units |
+| `unitrefine/allen_noise_neural/model_info.json` | Metric parameters, requirements, label conversion |
+| `unitrefine/allen_noise_neural/training_data.csv`, `labels.csv` | Training metrics and labels |
+| `unitrefine/allen_noise_neural/model_accuracies.csv` | Hyperparameter search results from `train_model` (unit-level split) |
+| `unitrefine/allen_noise_neural/cv_results.json` | Unit, probe and curator counts, probes per type, plus grouped-CV accuracy and balanced accuracy for all five labelings |
+| `unitrefine/allen_noise_neural/README.md` | Model card (written only when uploading) |
+| `bombcell/bombcell_thresholds.json` | Full Bombcell thresholds: tuned `noise` section, default `mua` and `non-somatic` |
+| `{unitrefine,bombcell}/<labeling>.pdf` | Confusion matrices vs human labels, one per labeling of that family |
+| `{unitrefine,bombcell}/per_curator.pdf` | Per curator: accuracy and balanced accuracy, default (pre) vs tuned (post), and the flipped units (tuned label differs from default) split into fixed (tuned = human) and mismatch (tuned ≠ human). Tick labels show probe and human neural/noise unit counts |
+| `{unitrefine,bombcell}/per_probe_type.pdf` | Same per probe type; UnitRefine adds `unitrefine_tuned_by_type` |
+| `{unitrefine,bombcell}/units_flipped.json` | Per analyzer S3 path, the units whose tuned (out-of-fold) label differs from the default one, with the human label: `{path: [{unit_id, human, <family>_default, <family>_tuned}, ...]}` |
+| `per_curator_results.csv`, `per_probe_type_results.csv` | Per curator or probe type: probe, unit, neural and noise counts, accuracy and balanced accuracy for all five labelings, and flipped / fixed / mismatch counts per family |
 | `curation_entries.csv` | Every human curation entry found (curator, date, counts, DocDB probe model) |
-| `probes_used.csv` | Every probe used for training after all filters: session, stream, analyzer S3 path, curator, probe model and type, label source, unit/label/noise counts, and how many units flipped |
-| `units_flipped.json` | Per analyzer S3 path, the units whose `unitrefine_tuned` (out-of-fold) label differs from `unitrefine_default`, with the human label: `{path: [{unit_id, human, unitrefine_default, unitrefine_tuned}, ...]}` |
+| `probes_used.csv` | Every probe used for training after all filters: session, stream, analyzer S3 path, curator, probe model and type, label source, unit/label/noise counts, and flipped / fixed / mismatch counts per family |
+| `units.json` | Every unit with its probe, curator, probe type, and the human and five automated labels: the input of `plot_results.py` |
 
 The model folder is `allen_noise_neural[_<suffix>]_<YYYY-MM-DD>/`, with the run date.
 
@@ -75,6 +76,25 @@ On Code Ocean, use **Reproducible Run**. No data assets need to be attached. Loc
 ```bash
 cd code
 python run_capsule.py [--model-suffix v2] [--upload-model true]
+```
+
+`run_capsule.py` ends by calling `plot_results.py`. To redo only the plots and summary tables from an existing
+`results/units.json` (no DocDB, S3 or training needed):
+
+```bash
+cd code
+python plot_results.py [--results-folder ../results]
+```
+
+For a run made before `units.json` existed, `rebuild_units.py` rebuilds it from `probes_used.csv`, the model folder
+(`training_data.csv`, `labels.csv`, `best_model.skops`) and the analyzers on S3 (lazily loaded, for the
+`unitrefine_label` / `decoder_label` default labels), then calls `plot_results.py`. Human, `unitrefine_default` and
+Bombcell labels are exact; the out-of-fold UnitRefine predictions are refit, and the model has no fixed seed, so
+they can differ slightly from the original run:
+
+```bash
+cd code
+python rebuild_units.py [--results-folder ../results] [--model-folder ../results/allen_noise_neural_...]
 ```
 
 | Argument | Default | Meaning |
@@ -95,7 +115,7 @@ uploads the whole model folder, including the training metrics and labels. The r
 ### Inspecting flipped units
 
 `code/view_flipped_units.py` opens [spikeinterface-gui](https://github.com/SpikeInterface/spikeinterface-gui) on the
-units in `units_flipped.json` (needs `pip install spikeinterface-gui` and access to the AIND S3 buckets):
+units in `results/unitrefine/units_flipped.json` (or the Bombcell one with `--flipped-file`) (needs `pip install spikeinterface-gui` and access to the AIND S3 buckets):
 
 ```bash
 cd code
@@ -103,7 +123,7 @@ python view_flipped_units.py                       # list probes with flipped un
 python view_flipped_units.py --probe 3 --mode web  # open probe 3 (index or S3 path); --mode desktop|web
 ```
 
-It loads that analyzer, keeps only the flipped units, and adds `human`, `unitrefine_default` and `unitrefine_tuned`
+It loads that analyzer, keeps only the flipped units, and adds `human`, `<family>_default` and `<family>_tuned`
 as columns in the unit table. A `fixed_by_retrain` column is `True` when the retrained label now matches the
 curator, and `False` when the retrain broke a label the old model had right.
 

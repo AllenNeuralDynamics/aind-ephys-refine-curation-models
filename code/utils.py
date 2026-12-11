@@ -2,6 +2,10 @@ import copy
 
 import boto3
 import numpy as np
+import spikeinterface.curation as sc
+from sklearn.base import clone
+from sklearn.model_selection import GroupKFold, cross_val_predict
+from spikeinterface.curation.model_based_curation import _format_metric_dataframe
 from botocore import UNSIGNED
 from botocore.config import Config
 
@@ -140,3 +144,59 @@ def tune_bombcell_noise_thresholds(metrics, human_labels, start_thresholds, n_ca
         if not improved:
             break
     return thresholds, best
+
+
+def unitrefine_default_labels(analyzer):
+    """Automated labels stored in the analyzer, as neural/noise ("unknown" if absent), and the property they came from."""
+    property_keys = analyzer.get_sorting_property_keys()
+    source = next((k for k in ("unitrefine_label", "decoder_label") if k in property_keys), None)
+    if source is None:
+        return np.array(["unknown"] * analyzer.get_num_units(), dtype="U10"), None
+    labels = analyzer.get_sorting_property(source).astype("U10")
+    labels[labels != "noise"] = "neural"
+    return labels, source
+
+
+def cross_validated_labels(metrics, human_labels, groups, probe_types, best_model, label_conversion, n_folds,
+                           min_train_probes_per_type):
+    """Out-of-fold UnitRefine (global and per probe type) and Bombcell labels on session-grouped folds.
+
+    Returns (labels dict, cv, by_type_model mask, formatted metrics, integer targets).
+    """
+    print("Evaluating new model with session-grouped cross-validation")
+    metrics_f = _format_metric_dataframe(metrics)[best_model.feature_names_in_]  # KeyError if any are missing
+    class_to_int = {v: k for k, v in label_conversion.items()}
+    y = np.array([class_to_int[l] for l in human_labels])
+    assert len(groups) == len(y) == len(metrics_f)
+    # Out-of-fold predictions: each probe is predicted by a model that never saw it.
+    # Hyperparameters were tuned by train_model on unit-level splits, so this is still slightly optimistic.
+    cv = GroupKFold(n_splits=min(n_folds, len(np.unique(groups))))
+    oof_ints = cross_val_predict(clone(best_model), metrics_f, y, groups=groups, cv=cv)
+    tuned = np.array([label_conversion[l] for l in oof_ints])
+
+    print("Evaluating probe-type-specific models on the same folds")
+    tuned_by_type = tuned.copy()  # types with too few training probes keep the global prediction
+    by_type_model = np.zeros(len(y), dtype=bool)
+    for train_idx, test_idx in cv.split(metrics_f, groups=groups):
+        for probe_type in np.unique(probe_types[test_idx]):
+            tr = train_idx[probe_types[train_idx] == probe_type]
+            te = test_idx[probe_types[test_idx] == probe_type]
+            if len(np.unique(groups[tr])) < min_train_probes_per_type:
+                continue
+            type_model = clone(best_model).fit(metrics_f.iloc[tr], y[tr])
+            tuned_by_type[te] = [label_conversion[l] for l in type_model.predict(metrics_f.iloc[te])]
+            by_type_model[te] = True
+    print(f"\t{by_type_model.sum()}/{len(y)} units predicted by a probe-type-specific model")
+
+    print("Tuning Bombcell noise thresholds with session-grouped cross-validation")
+    default_noise_thresholds = sc.bombcell_get_default_thresholds()["noise"]
+    bombcell_default = bombcell_noise_labels(metrics, default_noise_thresholds)
+    bombcell_tuned = np.empty(len(human_labels), dtype="U10")
+    for train_idx, test_idx in cv.split(metrics, groups=groups):  # same folds as cross_val_predict
+        fold_thresholds, _ = tune_bombcell_noise_thresholds(
+            metrics.iloc[train_idx], human_labels[train_idx], default_noise_thresholds
+        )
+        bombcell_tuned[test_idx] = bombcell_noise_labels(metrics.iloc[test_idx], fold_thresholds)
+    labels = dict(unitrefine_tuned=tuned, unitrefine_tuned_by_type=tuned_by_type,
+                  bombcell_default=bombcell_default, bombcell_tuned=bombcell_tuned)
+    return labels, cv, by_type_model, metrics_f, y
